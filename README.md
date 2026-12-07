@@ -1,0 +1,1 @@
+# sheng-macos-dualboot-optimized-xiaomi6spro12-512
