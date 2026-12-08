@@ -1,0 +1,167 @@
+name: sheng macOS dual boot (optimized)
+
+on:
+  workflow_dispatch:
+    inputs:
+      linux_capacity_bytes:
+        description: 'Measured partition-size:linux in bytes'
+        required: true
+        type: string
+        default: '124748038144'
+      data_gib:
+        description: 'macOS Data volume size in GiB (90, or 85/80 if the build is too large)'
+        required: true
+        type: string
+        default: '90'
+      boot_b_max_bytes:
+        description: 'boot_b size in bytes (normally 201326592)'
+        required: true
+        type: string
+        default: '201326592'
+      build_root_storage:
+        description: 'Build the raw root image for the linux partition'
+        required: true
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  images:
+    runs-on: macos-26
+    timeout-minutes: 360
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      UNIXNU_IPSW_JOBS: 16
+      ARTIFACT_RECIPIENT: ${{ vars.UNIXNU_ARTIFACT_RECIPIENT }}
+      UNIXNU_LINUX_CAPACITY_BYTES: ${{ inputs.linux_capacity_bytes }}
+      UNIXNU_DATA_GIB: ${{ inputs.data_gib }}
+      UNIXNU_BOOT_MAX_BYTES: ${{ inputs.boot_b_max_bytes }}
+      UNIXNU_BUILD_ROOT_STORAGE: ${{ inputs.build_root_storage }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Validate secrets and dispatch inputs
+        env:
+          UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+          UNIXNU_LAB_PASSWORD: ${{ secrets.UNIXNU_LAB_PASSWORD }}
+        run: |
+          if [[ ! $UNIXNU_UNIQUE_CHIP_ID =~ ^[0-9a-fA-F]{16}$ ||
+                $UNIXNU_UNIQUE_CHIP_ID == 0000000000000000 ||
+                -z $UNIXNU_LAB_PASSWORD ||
+                ! $ARTIFACT_RECIPIENT =~ ^age1[0-9a-z]+$ ]]; then
+            printf 'Configure UNIXNU_UNIQUE_CHIP_ID and UNIXNU_LAB_PASSWORD Secrets, and the age public recipient Variable.\n' >&2
+            exit 1
+          fi
+          if [[ ! $UNIXNU_LINUX_CAPACITY_BYTES =~ ^[0-9]+$ ||
+                ! $UNIXNU_DATA_GIB =~ ^[0-9]+$ ||
+                ! $UNIXNU_BOOT_MAX_BYTES =~ ^[0-9]+$ ]]; then
+            printf 'All numeric inputs must be positive integers.\n' >&2
+            exit 1
+          fi
+          python3 - <<'PY'
+          import os
+          mib = 1 << 20
+          capacity = int(os.environ['UNIXNU_LINUX_CAPACITY_BYTES'])
+          data = int(os.environ['UNIXNU_DATA_GIB'])
+          boot = int(os.environ['UNIXNU_BOOT_MAX_BYTES'])
+          if capacity <= 0 or capacity % mib or not 32 << 30 <= capacity <= 512 << 30:
+              raise SystemExit('linux_capacity_bytes is outside the plausible range')
+          if not 40 <= data <= 200:
+              raise SystemExit('data_gib must be between 40 and 200')
+          if not mib <= boot <= 512 << 20:
+              raise SystemExit('boot_b_max_bytes is outside the plausible range')
+          PY
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+
+      - name: Install the UniXNU build tools
+        run: |
+          df -h "$RUNNER_TEMP"
+          brew install dtc llvm lld llvm@22 lld@22 cmake mtools ninja glslang shaderc \
+            spirv-tools bison pkgconf rustup unifdef openssl@3 zstd age blacktop/tap/ipsw
+          rustup toolchain install 1.98.0 --profile minimal --component rust-src
+          {
+            echo "$HOME/.cargo/bin"
+            echo "$(brew --prefix bison)/bin"
+          } >> "$GITHUB_PATH"
+
+      - name: Build boot image and linux-partition root image
+        id: build
+        env:
+          BUILD_WORKSPACE: ${{ runner.temp }}/sheng-${{ github.run_id }}-${{ github.run_attempt }}
+          UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+          UNIXNU_LAB_PASSWORD: ${{ secrets.UNIXNU_LAB_PASSWORD }}
+        run: |
+          if ! bash build-macos.sh "$BUILD_WORKSPACE" >"$RUNNER_TEMP/sheng-build.log" 2>&1; then
+            printf 'The build failed. The full log will be encrypted for download.\n' >&2
+            exit 1
+          fi
+
+      - name: Verify the artifacts offline
+        id: verify
+        env:
+          BUILD_WORKSPACE: ${{ runner.temp }}/sheng-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          target="$BUILD_WORKSPACE/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos"
+          python3 scripts/verify.py \
+            --target "$target" \
+            --capacity-bytes "$UNIXNU_LINUX_CAPACITY_BYTES" \
+            --data-gib "$UNIXNU_DATA_GIB" \
+            --boot-max-bytes "$UNIXNU_BOOT_MAX_BYTES" \
+            --root-storage "$UNIXNU_BUILD_ROOT_STORAGE"
+
+      - name: Encrypt device-specific files
+        id: package
+        env:
+          BUILD_WORKSPACE: ${{ runner.temp }}/sheng-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -o pipefail
+          df -h "$BUILD_WORKSPACE"
+          target="$BUILD_WORKSPACE/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos"
+          mkdir -p artifacts
+          for file in "$target/boot/boot.img" "$target/package.manifest.json" \
+                      "$target/userdata/unixnu-root.json"; do
+            [[ -f $file ]] || continue
+            age -r "$ARTIFACT_RECIPIENT" -o "artifacts/${file##*/}.age" "$file"
+          done
+          if [[ $UNIXNU_BUILD_ROOT_STORAGE == true ]]; then
+            zstd -T0 -3 -c "$target/userdata/unixnu-root.img" \
+              | age -r "$ARTIFACT_RECIPIENT" \
+              | split -b 1024m -a 3 - artifacts/unixnu-root.img.zst.age.part-
+          else
+            printf 'Root storage build was disabled; no root image was packaged.\n' >&2
+          fi
+          cd artifacts
+          shasum -a 256 *.age *.age.part-* > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Encrypt the diagnostic log
+        id: failure_report
+        if: ${{ failure() && steps.build.outcome == 'failure' }}
+        run: |
+          mkdir -p diagnostics
+          age -r "$ARTIFACT_RECIPIENT" -o diagnostics/sheng-build.log.age "$RUNNER_TEMP/sheng-build.log"
+
+      - name: Save encrypted files to a draft release
+        if: ${{ !cancelled() && (steps.package.outcome == 'success' || steps.failure_report.outcome == 'success') }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PACKAGE_STATUS: ${{ steps.package.outcome }}
+        run: |
+          tag="sheng-macos-optimized-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          if [[ $PACKAGE_STATUS == success ]]; then
+            files=(artifacts/*.age artifacts/*.age.part-* artifacts/SHA256SUMS)
+            description="Encrypted device-specific images. The root image targets the linux partition. Join .age.part-* files in filename order, decrypt with age, decompress with zstd, then verify SHA-256 against unixnu-root.json."
+          else
+            files=(diagnostics/sheng-build.log.age)
+            description="Encrypted diagnostic log from an unsuccessful optimized build."
+          fi
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --draft --target "$GITHUB_SHA" \
+            --title "sheng macOS 27.3 optimized (run ${GITHUB_RUN_NUMBER})" \
+            --notes "$description" "${files[@]}"
